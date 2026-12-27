@@ -173,7 +173,7 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
 
   let targetAccountId: string;
   let zernioApiProfileId: string | undefined;
-  const platformSpecificData: Record<string, any> = {};
+  const platformOptions: Record<string, any> = {};
 
   if (targetConnection) {
     targetAccountId = targetConnection.connectionId;
@@ -184,7 +184,7 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
     if (targetAccountId.includes("::")) {
       const [baseId, orgUrn] = targetAccountId.split("::");
       targetAccountId = baseId;
-      platformSpecificData.organizationUrn = orgUrn;
+      platformOptions.organizationUrn = orgUrn;
     }
 
     const matchingProfile = allProfiles.find((p) => p.id === targetConnection!.zernioProfileId);
@@ -517,18 +517,23 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
       }
     }
 
-    // For Threads (and Twitter/X), support multithread publishing via Zernio platformSpecificData.threadItems
+    // For Threads (and Twitter/X), support multithread publishing via Zernio v2 platformOptions.threadItems
+    // In v2, threadItems is the COMPLETE thread including item 0; top-level content is display/search only.
     let postContentToSend = stripMarkdown(postBody);
+    let useThreadItems = false;
     if (post.channel === "threads" || post.channel === "twitter" || post.channel === "x") {
       const threadItems = parseThreadItems(postBody);
       if (threadItems.length > 1) {
-        // In Zernio's API for threads and twitter:
-        // - 'content' is the root post (threadItems[0])
-        // - 'mediaItems' on root payload attaches carousel to the root post (where Meta Threads supports carousels)
-        // - 'platformSpecificData.threadItems' contains only the SUBSEQUENT reply posts (threadItems.slice(1))
+        useThreadItems = true;
         postContentToSend = stripMarkdown(threadItems[0]);
-        platformSpecificData.threadItems = threadItems.slice(1).map((item) => {
-          return { content: stripMarkdown(item) };
+        platformOptions.threadItems = threadItems.map((item, idx) => {
+          const entry: { content: string; mediaItems?: ZernioMediaItem[] } = {
+            content: stripMarkdown(item),
+          };
+          if (idx === 0 && mediaItems.length > 0) {
+            entry.mediaItems = mediaItems;
+          }
+          return entry;
         });
       }
     }
@@ -536,15 +541,15 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
     // For YouTube, extract video title, tags, category, and metadata from youtube.md if available
     if (post.channel === "youtube") {
       const cleanTitle = (postTitle || postBody.split("\n")[0] || "Video").trim();
-      platformSpecificData.title = cleanTitle.substring(0, 100);
-      if (platformSpecificData.visibility === undefined) {
-        platformSpecificData.visibility = "public";
+      platformOptions.title = cleanTitle.substring(0, 100);
+      if (platformOptions.visibility === undefined) {
+        platformOptions.visibility = "public";
       }
-      if (platformSpecificData.madeForKids === undefined) {
-        platformSpecificData.madeForKids = false;
+      if (platformOptions.madeForKids === undefined) {
+        platformOptions.madeForKids = false;
       }
-      if (platformSpecificData.categoryId === undefined) {
-        platformSpecificData.categoryId = "28"; // Science & Technology
+      if (platformOptions.categoryId === undefined) {
+        platformOptions.categoryId = "28"; // Science & Technology
       }
 
       // Check for youtube.md to pull all SEO tags
@@ -565,7 +570,7 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
               }
             }
             if (validTags.length > 0) {
-              platformSpecificData.tags = validTags;
+              platformOptions.tags = validTags;
             }
           }
         } catch (err) {
@@ -579,17 +584,15 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
       accountId: targetAccountId,
       content: postContentToSend,
       title: postTitle ? stripMarkdown(postTitle) : undefined,
-      mediaItems: mediaItems.length > 0 ? mediaItems : undefined,
-      mediaUrls: uploadedMediaUrls.length > 0 ? uploadedMediaUrls : undefined,
-      postType: postType as any,
+      mediaItems: !useThreadItems && mediaItems.length > 0 ? mediaItems : undefined,
       queuedFromProfile: zernioApiProfileId,
-      platformSpecificData:
-        Object.keys(platformSpecificData).length > 0 ? platformSpecificData : undefined,
+      platformOptions:
+        Object.keys(platformOptions).length > 0 ? platformOptions : undefined,
     };
 
-    console.log("[Publisher] Sending payload to Zernio (queuing):", JSON.stringify(payload, null, 2));
+    console.log("[Publisher] Sending payload to Zernio v2 (queuing):", JSON.stringify(payload, null, 2));
     const zernioRes = await publishPostToZernio(apiKey, payload);
-    console.log("[Publisher] Zernio queue result:", JSON.stringify(zernioRes, null, 2));
+    console.log("[Publisher] Zernio v2 queue result:", JSON.stringify(zernioRes, null, 2));
 
     // 5. Update post in DB
     const nowIso = new Date().toISOString();
@@ -601,8 +604,12 @@ export async function publishChannelPost(channelPostId: string): Promise<Publish
     const plObj = rawPostObj?.platforms?.[0];
     let resolvedPostUrl = plObj?.platformPostUrl || rawPostObj?.platformPostUrl || null;
     const resolvedPostId = plObj?.platformPostId || rawPostObj?.platformPostId || null;
+    const resolvedUsername =
+      plObj?.username ||
+      (typeof plObj?.accountId === "object" ? plObj?.accountId?.username : null) ||
+      null;
     if (!resolvedPostUrl && resolvedPostId) {
-      resolvedPostUrl = constructPlatformPostUrl(post.channel, String(resolvedPostId), plObj?.accountId?.username);
+      resolvedPostUrl = constructPlatformPostUrl(post.channel, String(resolvedPostId), resolvedUsername);
     }
 
     await db

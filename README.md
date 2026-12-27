@@ -64,7 +64,7 @@ flowchart TD
 
     subgraph External ["External Services"]
         MSGraph[Microsoft Graph API]
-        Zernio[Zernio API v1]
+        Zernio[Zernio API v2]
         LI[LinkedIn Document Post]
         YT[YouTube Video]
         IG[Instagram Carousel / Reel]

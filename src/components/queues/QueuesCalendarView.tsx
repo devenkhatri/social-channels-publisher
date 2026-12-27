@@ -32,7 +32,7 @@ interface QueuedPostPlatform {
   displayName?: string | null;
   profilePicture?: string | null;
   scheduledFor?: string | null;
-  platformSpecificData?: Record<string, any>;
+  platformOptions?: Record<string, any>;
   platformPostUrl?: string | null;
   platformPostId?: string | null;
   publishedAt?: string | null;
