@@ -2,7 +2,100 @@ import { db, schema, checkpointDb } from "@/db";
 import { eq, ne } from "drizzle-orm";
 import { encrypt, decrypt } from "@/lib/crypto";
 
-const ZERNIO_BASE_URL = process.env.ZERNIO_BASE_URL || "https://api.zernio.com/v1";
+const ZERNIO_BASE_URL = process.env.ZERNIO_BASE_URL || "https://api.zernio.com/v2";
+
+interface ZernioV2ErrorBody {
+  error?: {
+    code?: string;
+    type?: string;
+    message?: string;
+    param?: string;
+    issues?: Array<{ path?: string; code?: string; message?: string }>;
+    retryable?: boolean;
+    requestId?: string;
+    docUrl?: string;
+    details?: Record<string, any>;
+  };
+  message?: string;
+}
+
+/**
+ * Formats a Zernio API v2 typed error response into a readable error message.
+ */
+function parseZernioError(res: Response, body: any, fallback: string): string {
+  const errObj = body?.error;
+  if (errObj && typeof errObj === "object") {
+    const code = errObj.code ? `[${errObj.code}] ` : "";
+    const msg = errObj.message || fallback;
+    const reqId = errObj.requestId ? ` (requestId: ${errObj.requestId})` : "";
+    return `${code}${msg}${reqId}`;
+  }
+  if (typeof errObj === "string" && errObj.trim()) {
+    return errObj;
+  }
+  if (typeof body?.message === "string" && body.message.trim()) {
+    return body.message;
+  }
+  return `${fallback} (HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""})`;
+}
+
+/**
+ * Fetches all pages from a cursor-paginated Zernio v2 list endpoint.
+ * Note: v2 filtered lists may return fewer items than `limit` (or 0 items)
+ * while `pagination.hasMore` is still true, so always follow `nextCursor`.
+ */
+async function fetchZernioAllPages(
+  urlWithoutCursor: string,
+  apiKey: string,
+  options?: { cache?: RequestCache; signal?: AbortSignal }
+): Promise<any[]> {
+  const items: any[] = [];
+  let cursor: string | null = null;
+  const maxPages = 100;
+
+  for (let i = 0; i < maxPages; i++) {
+    const separator = urlWithoutCursor.includes("?") ? "&" : "?";
+    const pageUrl: string = cursor
+      ? `${urlWithoutCursor}${separator}cursor=${encodeURIComponent(cursor)}`
+      : urlWithoutCursor;
+
+    const res: Response = await fetch(pageUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      cache: options?.cache,
+      signal: options?.signal,
+    });
+
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => null);
+      const err = new Error(
+        parseZernioError(res, errorBody, `Zernio API request failed for ${urlWithoutCursor}`)
+      ) as Error & { status?: number; code?: string };
+      err.status = res.status;
+      err.code = (errorBody as ZernioV2ErrorBody | null)?.error?.code;
+      throw err;
+    }
+
+    const data: any = await res.json();
+    const pageItems = Array.isArray(data)
+      ? data
+      : data?.data || data?.posts || data?.profiles || data?.accounts || [];
+    items.push(...pageItems);
+
+    const hasMore = Boolean(data?.pagination?.hasMore);
+    const nextCursor: string | null = data?.pagination?.nextCursor || null;
+
+    if (!hasMore || !nextCursor) {
+      break;
+    }
+    cursor = nextCursor;
+  }
+
+  return items;
+}
 
 export interface ZernioConnectionView {
   id: string;
@@ -251,73 +344,60 @@ export async function testZernioConnection(apiKey: string): Promise<{
   availableChannels?: string[];
 }> {
   try {
-    const [profilesRes, accountsRes] = await Promise.all([
-      fetch(`${ZERNIO_BASE_URL}/profiles`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-      }),
-      fetch(`${ZERNIO_BASE_URL}/accounts`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-      }),
+    const [profilesResult, accountsResult] = await Promise.allSettled([
+      fetchZernioAllPages(`${ZERNIO_BASE_URL}/profiles?limit=100`, apiKey),
+      fetchZernioAllPages(
+        `${ZERNIO_BASE_URL}/accounts?limit=100&include=metadata,profile`,
+        apiKey
+      ),
     ]);
 
+    const profilesStatus =
+      profilesResult.status === "rejected" ? (profilesResult.reason as any)?.status : 200;
+    const accountsStatus =
+      accountsResult.status === "rejected" ? (accountsResult.reason as any)?.status : 200;
+
     if (
-      profilesRes.status === 401 ||
-      profilesRes.status === 403 ||
-      accountsRes.status === 401 ||
-      accountsRes.status === 403
+      profilesStatus === 401 ||
+      profilesStatus === 403 ||
+      accountsStatus === 401 ||
+      accountsStatus === 403
     ) {
       return { valid: false, message: "Invalid Zernio API key (Unauthorized)" };
     }
 
-    if (!profilesRes.ok && !accountsRes.ok) {
+    if (profilesResult.status === "rejected" && accountsResult.status === "rejected") {
       return {
         valid: false,
-        message: `Zernio API returned status ${profilesRes.status}: ${profilesRes.statusText}`,
+        message:
+          (profilesResult.reason as any)?.message ||
+          (accountsResult.reason as any)?.message ||
+          "Failed to connect to Zernio API",
       };
     }
 
-    let profilesCount = 0;
-    if (profilesRes.ok) {
-      const pData = await profilesRes.json();
-      const rawList = Array.isArray(pData)
-        ? pData
-        : pData?.profiles || pData?.data || [];
-      profilesCount = rawList.length;
-    }
-
-    let connectionsCount = 0;
+    const profilesList = profilesResult.status === "fulfilled" ? profilesResult.value : [];
+    const accountsList = accountsResult.status === "fulfilled" ? accountsResult.value : [];
+    const profilesCount = profilesList.length;
+    const connectionsCount = accountsList.length;
     const channels: string[] = [];
-    if (accountsRes.ok) {
-      const aData = await accountsRes.json();
-      const accountsList = Array.isArray(aData)
-        ? aData
-        : aData?.accounts || aData?.data || [];
-      connectionsCount = accountsList.length;
-      accountsList.forEach((acc: any) => {
-        const rawPlatform = (acc.platform || "").toLowerCase();
-        const normPlatform = rawPlatform === "x" ? "twitter" : rawPlatform;
-        if (normPlatform && !channels.includes(normPlatform)) {
-          channels.push(normPlatform);
+
+    accountsList.forEach((acc: any) => {
+      const rawPlatform = (acc.platform || "").toLowerCase();
+      const normPlatform = rawPlatform === "x" ? "twitter" : rawPlatform;
+      if (normPlatform && !channels.includes(normPlatform)) {
+        channels.push(normPlatform);
+      }
+      if (rawPlatform === "linkedin") {
+        const hasOrgs =
+          (Array.isArray(acc.metadata?.availableOrganizations) &&
+            acc.metadata.availableOrganizations.length > 0) ||
+          acc.metadata?.accountType === "organization";
+        if (hasOrgs && !channels.includes("linkedin_page")) {
+          channels.push("linkedin_page");
         }
-        if (rawPlatform === "linkedin") {
-          const hasOrgs =
-            (Array.isArray(acc.metadata?.availableOrganizations) &&
-              acc.metadata.availableOrganizations.length > 0) ||
-            acc.metadata?.accountType === "organization";
-          if (hasOrgs && !channels.includes("linkedin_page")) {
-            channels.push("linkedin_page");
-          }
-        }
-      });
-    }
+      }
+    });
 
     const channelsText =
       channels.length > 0
@@ -362,43 +442,31 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
     accountNameLower.includes("company") ||
     accountNameLower.includes("org");
 
-  // Fetch both /profiles and /accounts concurrently
-  const [profilesRes, accountsRes] = await Promise.all([
-    fetch(`${ZERNIO_BASE_URL}/profiles`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    }),
-    fetch(`${ZERNIO_BASE_URL}/accounts`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    }),
+  // Fetch both /v2/profiles and /v2/accounts (with metadata & profile included) concurrently
+  const [profilesResult, accountsResult] = await Promise.allSettled([
+    fetchZernioAllPages(`${ZERNIO_BASE_URL}/profiles?limit=100`, apiKey),
+    fetchZernioAllPages(
+      `${ZERNIO_BASE_URL}/accounts?limit=100&include=metadata,profile`,
+      apiKey
+    ),
   ]);
 
-  if (!profilesRes.ok && !accountsRes.ok) {
+  if (profilesResult.status === "rejected" && accountsResult.status === "rejected") {
     throw new Error(
-      `Failed to fetch profiles/accounts from Zernio: ${profilesRes.statusText || accountsRes.statusText}`
+      `Failed to fetch profiles/accounts from Zernio: ${
+        (profilesResult.reason as any)?.message || (accountsResult.reason as any)?.message
+      }`
     );
   }
 
-  let rawProfiles: any[] = [];
-  if (profilesRes.ok) {
-    const json = await profilesRes.json();
-    rawProfiles = Array.isArray(json)
-      ? json
-      : json?.profiles || json?.data || [];
-  }
-
-  let rawAccounts: any[] = [];
-  if (accountsRes.ok) {
-    const json = await accountsRes.json();
-    rawAccounts = Array.isArray(json)
-      ? json
-      : json?.accounts || json?.data || [];
-  }
+  let rawProfiles: any[] = profilesResult.status === "fulfilled" ? profilesResult.value : [];
+  const rawAccounts: any[] = accountsResult.status === "fulfilled" ? accountsResult.value : [];
 
   // If /profiles is empty but /accounts has connections, synthesize a default profile
   if (rawProfiles.length === 0 && rawAccounts.length > 0) {
     rawProfiles = [
       {
-        _id: "default-profile",
+        id: "default-profile",
         name: "Default Profile",
         isDefault: true,
       },
@@ -419,7 +487,7 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
   const assignedAccountIds = new Set<string>();
 
   for (const p of rawProfiles) {
-    const zernioProfileId = String(p._id || p.id || p.profileId);
+    const zernioProfileId = String(p.id || p._id || p.profileId);
     const profileInternalId = crypto.randomUUID();
     const profileName = p.name || p.displayName || "Default Profile";
     const isDefault = p.isDefault ? 1 : rawProfiles.length === 1 ? 1 : 0;
@@ -440,7 +508,9 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
     // Find all accounts associated with this profile
     const matchingAccounts = rawAccounts.filter((acc: any) => {
       const accProfId =
-        typeof acc.profileId === "object" ? acc.profileId?._id : acc.profileId;
+        typeof acc.profileId === "object"
+          ? acc.profileId?.id || acc.profileId?._id
+          : acc.profileId;
       return (
         accProfId === zernioProfileId ||
         (!accProfId && rawProfiles.length === 1)
@@ -448,7 +518,7 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
     });
 
     for (const acc of matchingAccounts) {
-      const connZernioId = String(acc._id || acc.id || acc.accountId);
+      const connZernioId = String(acc.id || acc._id || acc.accountId);
       assignedAccountIds.add(connZernioId);
 
       let platform = (
@@ -567,7 +637,7 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
   // Handle any orphan accounts that weren't assigned to any profile
   const unassignedAccounts = rawAccounts.filter(
     (acc: any) =>
-      !assignedAccountIds.has(String(acc._id || acc.id || acc.accountId))
+      !assignedAccountIds.has(String(acc.id || acc._id || acc.accountId))
   );
 
   if (unassignedAccounts.length > 0) {
@@ -584,7 +654,7 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
     insertedProfilesCount++;
 
     for (const acc of unassignedAccounts) {
-      const connZernioId = String(acc._id || acc.id || acc.accountId);
+      const connZernioId = String(acc.id || acc._id || acc.accountId);
       let platform = (acc.platform || "unknown").toLowerCase();
       if (platform === "x") platform = "twitter";
       if (
@@ -674,7 +744,8 @@ export async function discoverProfiles(accountId: string): Promise<DiscoveryResu
 }
 
 /**
- * Requests a presigned upload URL from Zernio and uploads binary buffer
+ * Starts a Zernio v2 media upload, PUTs the binary buffer to the presigned URL,
+ * and confirms completion via POST /v2/media/uploads/{uploadId}/complete.
  */
 export async function uploadMediaToZernio(
   apiKey: string,
@@ -682,28 +753,41 @@ export async function uploadMediaToZernio(
   filename: string,
   contentType: string
 ): Promise<{ publicUrl: string; key?: string }> {
-  // Step 1: Request presigned URL
-  const presignRes = await fetch(`${ZERNIO_BASE_URL}/media/presign`, {
+  const idempotencyKey = crypto.randomUUID();
+
+  // Step 1: Create media upload session (v2 requires Idempotency-Key)
+  const createRes = await fetch(`${ZERNIO_BASE_URL}/media/uploads`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
     },
     body: JSON.stringify({
       filename,
       contentType,
+      size: buffer.length,
     }),
   });
 
-  if (!presignRes.ok) {
-    const errorText = await presignRes.text();
-    throw new Error(`Failed to request presigned upload URL from Zernio: ${errorText}`);
+  if (!createRes.ok) {
+    const errorBody = await createRes.json().catch(() => null);
+    throw new Error(
+      `Failed to create media upload session on Zernio: ${parseZernioError(
+        createRes,
+        errorBody,
+        "Media upload creation failed"
+      )}`
+    );
   }
 
-  const { uploadUrl, publicUrl, key } = await presignRes.json();
+  const createData = await createRes.json();
+  const uploadId: string | undefined = createData?.id;
+  const uploadUrl: string | undefined = createData?.uploadUrl;
+  const initialUrl: string | undefined = createData?.url || createData?.publicUrl;
 
-  if (!uploadUrl) {
-    throw new Error("Zernio did not return an uploadUrl in presign response.");
+  if (!uploadId || !uploadUrl) {
+    throw new Error("Zernio did not return id and uploadUrl in media upload response.");
   }
 
   // Step 2: PUT binary buffer to uploadUrl
@@ -717,10 +801,39 @@ export async function uploadMediaToZernio(
   });
 
   if (!uploadRes.ok) {
-    throw new Error(`Failed to upload media to Zernio S3/storage: ${uploadRes.statusText}`);
+    throw new Error(`Failed to upload media to Zernio storage: ${uploadRes.statusText}`);
   }
 
-  return { publicUrl, key };
+  // Step 3: Confirm upload completion (required in Zernio API v2)
+  const completeRes = await fetch(
+    `${ZERNIO_BASE_URL}/media/uploads/${encodeURIComponent(uploadId)}/complete`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+    }
+  );
+
+  if (!completeRes.ok) {
+    const errorBody = await completeRes.json().catch(() => null);
+    throw new Error(
+      `Failed to confirm media upload completion on Zernio: ${parseZernioError(
+        completeRes,
+        errorBody,
+        "Media upload completion failed"
+      )}`
+    );
+  }
+
+  const completed = await completeRes.json();
+  const publicUrl = completed?.url || initialUrl;
+
+  if (!publicUrl) {
+    throw new Error("Zernio did not return a public url after completing media upload.");
+  }
+
+  return { publicUrl, key: uploadId };
 }
 
 export interface ZernioMediaItem {
@@ -731,56 +844,36 @@ export interface ZernioMediaItem {
 
 export interface ZernioPublishPayload {
   platform: "linkedin" | "youtube" | "instagram" | "facebook" | "threads" | "twitter" | "x" | "linkedin_page";
-  accountId: string; // The social profile ID in Zernio
+  accountId: string; // The social account ID in Zernio
   content: string;
   title?: string | null;
   mediaItems?: ZernioMediaItem[];
-  mediaUrls?: string[];
-  postType?: "reel" | "video" | "document" | "carousel" | "feed";
   publishNow?: boolean;
   scheduledFor?: string | null;
   queuedFromProfile?: string | null;
   queueId?: string | null;
-  platformSpecificData?: Record<string, any>;
+  platformOptions?: Record<string, any>;
 }
 
 /**
- * Publishes or queues a post to Zernio
+ * Publishes or queues a post via Zernio API v2 (POST /v2/posts)
  */
 export async function publishPostToZernio(
   apiKey: string,
   payload: ZernioPublishPayload
 ): Promise<{ id: string; status: string; scheduledFor?: string | null; rawResponse: any }> {
   const idempotencyKey = crypto.randomUUID();
-
-  // Normalize mediaItems array
-  let mediaItems: ZernioMediaItem[] = payload.mediaItems ? [...payload.mediaItems] : [];
-  if (mediaItems.length === 0 && payload.mediaUrls && payload.mediaUrls.length > 0) {
-    mediaItems = payload.mediaUrls.map((url) => {
-      let type: "image" | "video" | "document" = "image";
-      if (
-        payload.platform === "youtube" ||
-        payload.postType === "video" ||
-        payload.postType === "reel" ||
-        /\.mp4(\?.*)?$/i.test(url)
-      ) {
-        type = "video";
-      } else if (payload.postType === "document" || /\.pdf(\?.*)?$/i.test(url)) {
-        type = "document";
-      }
-      return { type, url };
-    });
-  }
+  const mediaItems: ZernioMediaItem[] = payload.mediaItems ? [...payload.mediaItems] : [];
 
   let targetAccountId = payload.accountId;
-  const specificData: Record<string, any> = { ...(payload.platformSpecificData || {}) };
+  const platformOptions: Record<string, any> = { ...(payload.platformOptions || {}) };
 
   // Handle compound accountId for LinkedIn Organization: "baseAccountId::urn:li:organization:123"
   if (targetAccountId.includes("::")) {
     const [baseId, orgUrn] = targetAccountId.split("::");
     targetAccountId = baseId;
-    if (!specificData.organizationUrn) {
-      specificData.organizationUrn = orgUrn;
+    if (!platformOptions.organizationUrn) {
+      platformOptions.organizationUrn = orgUrn;
     }
   }
 
@@ -798,31 +891,31 @@ export async function publishPostToZernio(
   };
 
   if (zernioPlatform === "youtube") {
-    // YouTube requires video title in platformSpecificData (max 100 chars)
+    // YouTube requires video title in platformOptions (max 100 chars)
     const rawTitle = payload.title || payload.content.split("\n")[0] || "Video";
     const cleanTitle = rawTitle
       .replace(/^(linkedin\s+(carousel\s+)?(caption|post):\s*)/i, "")
       .trim();
-    specificData.title = cleanTitle.substring(0, 100);
-    if (specificData.visibility === undefined) {
-      specificData.visibility = "public";
+    platformOptions.title = cleanTitle.substring(0, 100);
+    if (platformOptions.visibility === undefined) {
+      platformOptions.visibility = "public";
     }
-    if (specificData.madeForKids === undefined) {
-      specificData.madeForKids = false;
+    if (platformOptions.madeForKids === undefined) {
+      platformOptions.madeForKids = false;
     }
-    if (specificData.categoryId === undefined) {
-      specificData.categoryId = "28"; // Science & Technology
+    if (platformOptions.categoryId === undefined) {
+      platformOptions.categoryId = "28"; // Science & Technology
     }
-    platformEntry.platformSpecificData = specificData;
+    platformEntry.platformOptions = platformOptions;
   } else if (zernioPlatform === "linkedin") {
-    if (payload.postType === "document" || mediaItems.some((m) => m.type === "document")) {
-      specificData.documentTitle = (payload.title || "Document").substring(0, 100);
+    if (mediaItems.some((m) => m.type === "document") && !platformOptions.documentTitle) {
+      platformOptions.documentTitle = (payload.title || "Document").substring(0, 100);
     }
-    if (Object.keys(specificData).length > 0) {
-      platformEntry.platformSpecificData = specificData;
+    if (Object.keys(platformOptions).length > 0) {
+      platformEntry.platformOptions = platformOptions;
     }
-  } else if (Object.keys(specificData).length > 0) {
-    platformEntry.platformSpecificData = specificData;
+  } else if (Object.keys(platformOptions).length > 0) {
+    platformEntry.platformOptions = platformOptions;
   }
 
   const body: any = {
@@ -830,8 +923,8 @@ export async function publishPostToZernio(
     content: payload.content,
   };
 
-  if (specificData.tags && Array.isArray(specificData.tags)) {
-    body.tags = specificData.tags;
+  if (platformOptions.tags && Array.isArray(platformOptions.tags)) {
+    body.tags = platformOptions.tags;
   }
 
   if (payload.queuedFromProfile) {
@@ -855,23 +948,6 @@ export async function publishPostToZernio(
     body.mediaItems = mediaItems;
   }
 
-  // Also include mediaUrls for backward compatibility
-  if (payload.mediaUrls && payload.mediaUrls.length > 0) {
-    body.mediaUrls = payload.mediaUrls;
-  } else if (mediaItems.length > 0) {
-    body.mediaUrls = mediaItems.map((m) => m.url);
-  }
-
-  // YouTube Shorts, Twitter, and Threads do not use postType field
-  if (
-    payload.postType &&
-    zernioPlatform !== "youtube" &&
-    zernioPlatform !== "twitter" &&
-    zernioPlatform !== "threads"
-  ) {
-    body.postType = payload.postType;
-  }
-
   const res = await fetch(`${ZERNIO_BASE_URL}/posts`, {
     method: "POST",
     headers: {
@@ -882,17 +958,31 @@ export async function publishPostToZernio(
     body: JSON.stringify(body),
   });
 
-  const responseJson = await res.json();
+  const responseJson = await res.json().catch(() => null);
 
   if (!res.ok) {
-    const errorMsg = responseJson?.message || responseJson?.error || JSON.stringify(responseJson);
-    throw new Error(`Zernio publishing error: ${errorMsg}`);
+    throw new Error(
+      `Zernio publishing error: ${parseZernioError(res, responseJson, "Failed to create post")}`
+    );
   }
 
-  const postObj = responseJson.post || responseJson.data || responseJson;
-  const postId = postObj._id || postObj.id || responseJson.id || responseJson.postId || idempotencyKey;
-  const status = postObj.status || responseJson.status || (payload.queuedFromProfile ? "scheduled" : "published");
-  const scheduledFor = postObj.scheduledFor || responseJson.scheduledFor || null;
+  // Note: immediate publish (publishNow: true) returns 202 with Location: /v2/jobs/job_post_{postId}
+  if (res.status === 202) {
+    const jobLocation = res.headers.get("location");
+    console.log(`[Zernio v2] Post accepted asynchronously (202). Location: ${jobLocation || "none"}`);
+  }
+
+  const postObj = responseJson?.post || responseJson?.data || responseJson || {};
+  const postId = postObj.id || postObj._id || responseJson?.id || responseJson?.postId || idempotencyKey;
+  const status =
+    postObj.status ||
+    responseJson?.status ||
+    (res.status === 202 ? "publishing" : payload.queuedFromProfile ? "scheduled" : "published");
+  const scheduledFor = postObj.scheduledFor || responseJson?.scheduledFor || null;
+
+  if (Array.isArray(postObj.warnings) && postObj.warnings.length > 0) {
+    console.warn("[Zernio v2] Post warnings:", JSON.stringify(postObj.warnings));
+  }
 
   return {
     id: String(postId),
@@ -942,7 +1032,7 @@ export interface QueuedPostPlatform {
   displayName?: string | null;
   profilePicture?: string | null;
   scheduledFor?: string | null;
-  platformSpecificData?: Record<string, any>;
+  platformOptions?: Record<string, any>;
   platformPostUrl?: string | null;
   platformPostId?: string | null;
   publishedAt?: string | null;
@@ -997,6 +1087,7 @@ export async function getZernioQueues(options?: {
 }): Promise<ZernioQueuesResponse> {
   const accounts = await db.select().from(schema.zernioAccounts);
   const profiles = await db.select().from(schema.zernioProfiles);
+  const connections = await db.select().from(schema.zernioConnections);
 
   const statusFilter = options?.status || "scheduled";
   const targetAccounts = options?.accountId
@@ -1017,31 +1108,14 @@ export async function getZernioQueues(options?: {
     try {
       const url =
         statusFilter === "all"
-          ? `${ZERNIO_BASE_URL}/posts?limit=100`
-          : `${ZERNIO_BASE_URL}/posts?status=${encodeURIComponent(statusFilter)}&limit=100`;
+          ? `${ZERNIO_BASE_URL}/posts?limit=100&include=platformOptions`
+          : `${ZERNIO_BASE_URL}/posts?status=${encodeURIComponent(
+              statusFilter
+            )}&limit=100&include=platformOptions`;
 
-      const res = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
-        cache: "no-store",
-      });
-
-      if (!res.ok) {
-        console.warn(`[Zernio Queues] Failed to fetch queues for account ${acc.name}: ${res.status}`);
-        accountSummaries.push({
-          accountId: acc.id,
-          accountName: acc.name,
-          totalQueued: 0,
-          platforms: [],
-          profiles: [],
-        });
-        continue;
-      }
-
-      const data = await res.json();
-      const rawPosts = data.posts || [];
+      const rawPosts = await fetchZernioAllPages(url, apiKey, { cache: "no-store" });
       const accountProfiles = profiles.filter((p) => p.zernioAccountId === acc.id);
+      const accountConnections = connections.filter((c) => c.zernioAccountId === acc.id);
 
       const platformsSet = new Set<string>();
 
@@ -1056,7 +1130,31 @@ export async function getZernioQueues(options?: {
 
           let postUrl = pl.platformPostUrl || p.platformPostUrl || null;
           const postId = pl.platformPostId || p.platformPostId || null;
-          const username = pl.accountId?.username || null;
+
+          // In v2, pl.accountId is a string ID; enrich display metadata from local connections
+          const plAccountId =
+            typeof pl.accountId === "string"
+              ? pl.accountId
+              : pl.accountId?.id || pl.accountId?._id || null;
+          const matchedConn = plAccountId
+            ? accountConnections.find(
+                (c) => c.connectionId === plAccountId || c.connectionId.startsWith(`${plAccountId}::`)
+              )
+            : undefined;
+
+          const username =
+            pl.username ||
+            (typeof pl.accountId === "object" ? pl.accountId?.username : null) ||
+            matchedConn?.username ||
+            null;
+          const displayName =
+            (typeof pl.accountId === "object" ? pl.accountId?.displayName : null) ||
+            matchedConn?.displayName ||
+            null;
+          const profilePicture =
+            (typeof pl.accountId === "object" ? pl.accountId?.profilePicture : null) ||
+            matchedConn?.profilePicture ||
+            null;
 
           if (!postUrl && postId) {
             postUrl = constructPlatformPostUrl(platName, String(postId), username);
@@ -1066,10 +1164,10 @@ export async function getZernioQueues(options?: {
             platform: platName,
             status: pl.status || p.status || "pending",
             username,
-            displayName: pl.accountId?.displayName || null,
-            profilePicture: pl.accountId?.profilePicture || null,
+            displayName,
+            profilePicture,
             scheduledFor: pl.scheduledFor || p.scheduledFor || null,
-            platformSpecificData: pl.platformSpecificData || {},
+            platformOptions: pl.platformOptions || {},
             platformPostUrl: postUrl,
             platformPostId: postId ? String(postId) : null,
             publishedAt: pl.publishedAt || p.publishedAt || null,
@@ -1077,7 +1175,7 @@ export async function getZernioQueues(options?: {
         });
 
         allPosts.push({
-          id: p._id || p.id,
+          id: String(p.id || p._id),
           zernioAccountId: acc.id,
           zernioAccountName: acc.name,
           profileId: p.queuedFromProfile || null,
@@ -1165,9 +1263,13 @@ export async function deleteZernioQueuedPost(
   });
 
   if (!res.ok) {
-    const errorJson = await res.json().catch(() => ({}));
+    const errorJson = await res.json().catch(() => null);
     throw new Error(
-      errorJson.message || `Failed to delete queued post from Zernio: ${res.statusText}`
+      parseZernioError(
+        res,
+        errorJson,
+        `Failed to delete queued post from Zernio: ${res.statusText}`
+      )
     );
   }
 
@@ -1226,14 +1328,17 @@ export async function getZernioPost(
       let postUrl = pl?.platformPostUrl || p.platformPostUrl || null;
       const platformPostId = pl?.platformPostId || p.platformPostId || null;
       const platName = pl?.platform || p.platform || "";
-      const username = pl?.accountId?.username || null;
+      const username =
+        pl?.username ||
+        (typeof pl?.accountId === "object" ? pl?.accountId?.username : null) ||
+        null;
 
       if (!postUrl && platformPostId) {
         postUrl = constructPlatformPostUrl(platName, String(platformPostId), username);
       }
 
       return {
-        id: String(p._id || p.id || postId),
+        id: String(p.id || p._id || postId),
         status: p.status || pl?.status || "unknown",
         scheduledFor: p.scheduledFor || pl?.scheduledFor || null,
         publishedAt: p.publishedAt || pl?.publishedAt || null,
@@ -1311,66 +1416,58 @@ export async function syncZernioStatuses(options?: {
       continue;
     }
 
-    let page = 1;
-    let hasMore = true;
+    try {
+      const rawPosts = await fetchZernioAllPages(
+        `${ZERNIO_BASE_URL}/posts?limit=100`,
+        apiKey,
+        { cache: "no-store" }
+      );
 
-    while (hasMore) {
-      try {
-        const res = await fetch(`${ZERNIO_BASE_URL}/posts?limit=100&page=${page}`, {
-          headers: { Authorization: `Bearer ${apiKey}` },
-          cache: "no-store",
+      for (const p of rawPosts) {
+        allZernioPosts.push({
+          id: String(p.id || p._id),
+          zernioAccountId: acc.id,
+          zernioAccountName: acc.name,
+          title: p.title || null,
+          content: p.content || null,
+          scheduledFor: p.scheduledFor || null,
+          publishedAt: p.publishedAt || null,
+          status: p.status || "scheduled",
+          platforms: (p.platforms || []).map((pl: any) => {
+            const platName = pl.platform || "unknown";
+            let postUrl = pl.platformPostUrl || p.platformPostUrl || null;
+            const postId = pl.platformPostId || p.platformPostId || null;
+            const username =
+              pl.username ||
+              (typeof pl.accountId === "object" ? pl.accountId?.username : null) ||
+              null;
+            if (!postUrl && postId) {
+              postUrl = constructPlatformPostUrl(platName, String(postId), username);
+            }
+            const errorMessage =
+              pl.error?.message ||
+              pl.errorMessage ||
+              p.error?.message ||
+              p.errorMessage ||
+              null;
+            return {
+              platform: platName,
+              status: pl.status || p.status,
+              scheduledFor: pl.scheduledFor || p.scheduledFor || null,
+              publishedAt: pl.publishedAt || p.publishedAt || null,
+              platformPostUrl: postUrl,
+              platformPostId: postId ? String(postId) : null,
+              username,
+              errorMessage,
+            };
+          }),
         });
-
-        if (!res.ok) {
-          hasMore = false;
-          continue;
-        }
-
-        const data = await res.json();
-        const rawPosts = data.posts || [];
-
-        for (const p of rawPosts) {
-          allZernioPosts.push({
-            id: String(p._id || p.id),
-            zernioAccountId: acc.id,
-            zernioAccountName: acc.name,
-            title: p.title || null,
-            content: p.content || null,
-            scheduledFor: p.scheduledFor || null,
-            publishedAt: p.publishedAt || null,
-            status: p.status || "scheduled",
-            platforms: (p.platforms || []).map((pl: any) => {
-              const platName = pl.platform || "unknown";
-              let postUrl = pl.platformPostUrl || p.platformPostUrl || null;
-              const postId = pl.platformPostId || p.platformPostId || null;
-              const username = pl.accountId?.username || null;
-              if (!postUrl && postId) {
-                postUrl = constructPlatformPostUrl(platName, String(postId), username);
-              }
-              return {
-                platform: platName,
-                status: pl.status || p.status,
-                scheduledFor: pl.scheduledFor || p.scheduledFor || null,
-                publishedAt: pl.publishedAt || p.publishedAt || null,
-                platformPostUrl: postUrl,
-                platformPostId: postId ? String(postId) : null,
-                username,
-                errorMessage: pl.errorMessage || p.errorMessage || null,
-              };
-            }),
-          });
-        }
-
-        const totalPages = data.pagination?.pages || 1;
-        if (page >= totalPages || rawPosts.length === 0) {
-          hasMore = false;
-        } else {
-          page++;
-        }
-      } catch (fetchErr) {
-        console.warn(`[syncZernioStatuses] Failed to fetch page ${page} for account ${acc.name}:`, fetchErr);
-        hasMore = false;
       }
+    } catch (fetchErr) {
+      console.warn(
+        `[syncZernioStatuses] Failed to fetch posts for account ${acc.name}:`,
+        fetchErr
+      );
     }
   }
 
